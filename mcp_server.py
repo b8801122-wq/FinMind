@@ -1,7 +1,8 @@
-import json
 import os
+from datetime import datetime, timedelta
 from typing import Optional
-import requests
+import pandas as pd
+from FinMind.data import DataLoader
 from mcp.server.fastmcp import FastMCP
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
@@ -13,7 +14,7 @@ try:
     from mcp.server.transport_security import TransportSecuritySettings
 
     mcp = FastMCP(
-        "AlphaVantage",
+        "FinMind",
         stateless_http=True,
         json_response=True,
         transport_security=TransportSecuritySettings(
@@ -22,226 +23,248 @@ try:
     )
 except ImportError:
     mcp = FastMCP(
-        "AlphaVantage",
+        "FinMind",
         stateless_http=True,
         json_response=True,
     )
 
-BASE_URL = "https://www.alphavantage.co/query"
+
+def _get_loader() -> DataLoader:
+    """Initialize FinMind DataLoader and authenticate if FINMIND_API_TOKEN is configured."""
+    dl = DataLoader()
+    token = os.environ.get("FINMIND_API_TOKEN", "").strip()
+    if token:
+        dl.login_by_token(api_token=token)
+    return dl
 
 
-def _call_av(params: dict) -> dict:
-    """Execute GET request against Alpha Vantage API using ALPHA_VANTAGE_API_KEY."""
-    api_key = os.environ.get("ALPHA_VANTAGE_API_KEY", "").strip()
-    if not api_key:
-        return {
-            "status": "error",
-            "message": "ALPHA_VANTAGE_API_KEY environment variable is not set on Render.",
-        }
-
-    query_params = {**params, "apikey": api_key}
-    try:
-        resp = requests.get(BASE_URL, params=query_params, timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as e:
-        return {"status": "error", "message": f"Request failed: {str(e)}"}
-
-    if "Error Message" in data:
-        return {"status": "error", "message": data["Error Message"]}
-    if "Note" in data:
-        return {"status": "rate_limited", "message": data["Note"]}
-    if "Information" in data and len(data) == 1:
-        return {"status": "info_or_limit", "message": data["Information"]}
-
-    return {"status": "success", "data": data}
+def _default_dates(days_back: int = 90) -> tuple[str, str]:
+    """Return (start_date, end_date) in YYYY-MM-DD format (Taiwan UTC+8)."""
+    end_dt = datetime.utcnow() + timedelta(hours=8)
+    start_dt = end_dt - timedelta(days=days_back)
+    return start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
 
 
-@mcp.tool()
-def get_company_overview(symbol: str) -> dict:
-    """
-    Fetch US stock/company fundamental overview, valuation ratios (PE, PEG, PB, EV/EBITDA),
-    EPS, dividend yield, profit margin, beta, and 52-week high/low via Alpha Vantage.
-
-    Args:
-        symbol: US ticker symbol (e.g., "BRK-B", "AAPL", "MSFT", "NVDA", "PLTR").
-    """
-    res = _call_av({"function": "OVERVIEW", "symbol": symbol.strip().upper()})
-    if res.get("status") != "success":
-        return res
-    if not res.get("data"):
-        return {
-            "status": "empty",
-            "symbol": symbol.strip().upper(),
-            "message": "No company overview returned (note: ETFs like SCHG/IAUM may not have corporate OVERVIEW data).",
-        }
-    return {"status": "success", "symbol": symbol.strip().upper(), "overview": res["data"]}
-
-
-@mcp.tool()
-def get_earnings_history(symbol: str, quarters: int = 8) -> dict:
-    """
-    Fetch historical annual and quarterly EPS (reported vs estimated EPS and surprise %) for a US stock.
-
-    Args:
-        symbol: US ticker symbol (e.g., "AAPL", "MSFT", "PLTR", "BRK-B").
-        quarters: Number of recent quarterly earnings records to return (default 8).
-    """
-    res = _call_av({"function": "EARNINGS", "symbol": symbol.strip().upper()})
-    if res.get("status") != "success":
-        return res
-    raw = res["data"]
+def _df_to_records(df: pd.DataFrame, max_rows: int = 120) -> dict:
+    """Convert DataFrame to clean JSON-serializable dict with row cap."""
+    if df is None or df.empty:
+        return {"rows_returned": 0, "total_rows": 0, "data": []}
+    total = len(df)
+    sliced = df.tail(max_rows).copy()
+    sliced = sliced.where(pd.notnull(sliced), None)
     return {
-        "status": "success",
-        "symbol": raw.get("symbol", symbol.strip().upper()),
-        "annualEarnings": raw.get("annualEarnings", [])[:5],
-        "quarterlyEarnings": raw.get("quarterlyEarnings", [])[:quarters],
+        "rows_returned": len(sliced),
+        "total_rows": total,
+        "truncated": total > max_rows,
+        "data": sliced.to_dict(orient="records"),
     }
 
 
 @mcp.tool()
-def get_stock_daily(symbol: str, limit_days: int = 30) -> dict:
+def search_taiwan_stock_info(keyword: str) -> dict:
     """
-    Fetch daily OHLCV price history for a US stock or ETF via Alpha Vantage.
+    Search Taiwan stock/ETF basic info (stock_id, stock_name, industry_category, type) by code or Chinese name.
 
     Args:
-        symbol: Ticker symbol (e.g., "SCHG", "BRK-B", "IAUM", "PLTR").
-        limit_days: Number of most recent trading days to return (default 30, max 100).
+        keyword: Stock code (e.g., "2330", "0050", "2881") or name keyword (e.g., "台積電", "永豐金", "高股息").
     """
-    res = _call_av({
-        "function": "TIME_SERIES_DAILY",
-        "symbol": symbol.strip().upper(),
-        "outputsize": "compact",
-    })
-    if res.get("status") != "success":
-        return res
-    raw = res["data"]
-    ts = raw.get("Time Series (Daily)", {})
-    sorted_dates = sorted(ts.keys(), reverse=True)[: min(max(limit_days, 1), 100)]
-    records = [{"date": d, **ts[d]} for d in sorted_dates]
+    dl = _get_loader()
+    df = dl.taiwan_stock_info()
+    if df is None or df.empty:
+        return {"status": "empty", "data": []}
+
+    kw = keyword.strip().upper()
+    mask = (
+        df["stock_id"].astype(str).str.upper().str.contains(kw, na=False)
+        | df["stock_name"].astype(str).str.upper().str.contains(kw, na=False)
+    )
+    matched = df[mask].drop_duplicates(subset=["stock_id"])
     return {
         "status": "success",
-        "symbol": symbol.strip().upper(),
-        "meta": raw.get("Meta Data", {}),
-        "rows_returned": len(records),
-        "daily_prices": records,
+        "keyword": keyword,
+        **_df_to_records(matched, max_rows=30),
     }
 
 
 @mcp.tool()
-def get_macro_indicator(
-    indicator: str = "FEDERAL_FUNDS_RATE",
-    interval: str = "monthly",
-    maturity: str = "10year",
-    limit: int = 12,
+def get_taiwan_stock_daily(
+    stock_id: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    days_back: int = 60,
+    max_rows: int = 100,
 ) -> dict:
     """
-    Fetch US macroeconomic indicators from Alpha Vantage.
+    Fetch daily OHLCV price, trading volume, and spread for a Taiwan stock or ETF via FinMind.
 
     Args:
-        indicator: One of "FEDERAL_FUNDS_RATE", "CPI", "INFLATION", "TREASURY_YIELD", "REAL_GDP", "UNEMPLOYMENT", "NONFARM_PAYROLL".
-        interval: Time interval ("daily", "weekly", "monthly", "quarterly", "annual"). Default "monthly".
-        maturity: Used only when indicator="TREASURY_YIELD" ("3month", "2year", "5year", "7year", "10year", "30year").
-        limit: Number of most recent observations to return (default 12).
+        stock_id: Taiwan stock/ETF symbol (e.g., "2330", "0050", "2881").
+        start_date: Start date in YYYY-MM-DD format. If omitted, uses days_back from today.
+        end_date: End date in YYYY-MM-DD format. Defaults to today (UTC+8).
+        days_back: Number of calendar days to look back when start_date is omitted (default 60).
+        max_rows: Maximum rows returned (default 100, keeps latest rows).
     """
-    func = indicator.strip().upper()
-    params = {"function": func}
-    if func == "TREASURY_YIELD":
-        params["interval"] = interval
-        params["maturity"] = maturity
-    elif func in ("FEDERAL_FUNDS_RATE", "CPI", "REAL_GDP"):
-        params["interval"] = interval
+    default_start, default_end = _default_dates(days_back)
+    s_date = start_date or default_start
+    e_date = end_date or default_end
 
-    res = _call_av(params)
-    if res.get("status") != "success":
-        return res
-    raw = res["data"]
-    series = raw.get("data", [])[:limit]
+    dl = _get_loader()
+    df = dl.taiwan_stock_daily(
+        stock_id=stock_id.strip(),
+        start_date=s_date,
+        end_date=e_date,
+    )
     return {
         "status": "success",
-        "name": raw.get("name", func),
-        "interval": raw.get("interval", interval),
-        "unit": raw.get("unit", ""),
-        "data": series,
+        "stock_id": stock_id.strip(),
+        "start_date": s_date,
+        "end_date": e_date,
+        **_df_to_records(df, max_rows=max_rows),
     }
 
 
 @mcp.tool()
-def get_technical_indicator(
-    symbol: str,
-    function: str = "RSI",
-    interval: str = "daily",
-    time_period: int = 14,
-    series_type: str = "close",
-    limit: int = 15,
+def get_taiwan_stock_chips(
+    stock_id: str,
+    chip_type: str = "institutional",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    days_back: int = 45,
+    max_rows: int = 100,
 ) -> dict:
     """
-    Fetch technical indicators (RSI, SMA, EMA, MACD, BBANDS, ADX, ATR) for a US ticker.
+    Fetch Taiwan stock chip/flow data: Three Major Institutional Investors or Margin Trading & Short Selling.
 
     Args:
-        symbol: US ticker symbol (e.g., "SCHG", "BRK-B", "IAUM", "PLTR").
-        function: Indicator name ("RSI", "SMA", "EMA", "MACD", "BBANDS", "ADX", "ATR").
-        interval: Bar interval ("daily", "weekly", "monthly"). Default "daily".
-        time_period: Lookback window (default 14).
-        series_type: Price type ("close", "open", "high", "low"). Default "close".
-        limit: Number of latest data points to return (default 15).
+        stock_id: Taiwan stock/ETF symbol (e.g., "2330", "2881", "0050").
+        chip_type: "institutional" (三大法人買賣超) or "margin" (融資融券餘額).
+        start_date: Start date in YYYY-MM-DD format.
+        end_date: End date in YYYY-MM-DD format.
+        days_back: Lookback days if start_date is omitted (default 45).
+        max_rows: Maximum rows returned (default 100).
     """
-    func = function.strip().upper()
-    params = {
-        "function": func,
-        "symbol": symbol.strip().upper(),
-        "interval": interval,
-        "series_type": series_type,
-    }
-    if func != "MACD":
-        params["time_period"] = time_period
+    default_start, default_end = _default_dates(days_back)
+    s_date = start_date or default_start
+    e_date = end_date or default_end
 
-    res = _call_av(params)
-    if res.get("status") != "success":
-        return res
-    raw = res["data"]
-    tech_key = next((k for k in raw.keys() if k.startswith("Technical Analysis:")), None)
-    if not tech_key:
-        return {"status": "success", "data": raw}
-    ts = raw[tech_key]
-    sorted_dates = sorted(ts.keys(), reverse=True)[:limit]
-    records = [{"date": d, **ts[d]} for d in sorted_dates]
+    dl = _get_loader()
+    if chip_type == "margin":
+        df = dl.taiwan_stock_margin_purchase_short_sale(
+            stock_id=stock_id.strip(),
+            start_date=s_date,
+            end_date=e_date,
+        )
+    else:
+        df = dl.taiwan_stock_institutional_investors(
+            stock_id=stock_id.strip(),
+            start_date=s_date,
+            end_date=e_date,
+        )
+
     return {
         "status": "success",
-        "symbol": symbol.strip().upper(),
-        "indicator": func,
-        "data": records,
+        "stock_id": stock_id.strip(),
+        "chip_type": chip_type,
+        "start_date": s_date,
+        "end_date": e_date,
+        **_df_to_records(df, max_rows=max_rows),
     }
 
 
 @mcp.tool()
-def query_alpha_vantage(function: str, params_json: str = "{}") -> dict:
+def get_taiwan_stock_fundamentals(
+    stock_id: str,
+    report_type: str = "month_revenue",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    max_rows: int = 100,
+) -> dict:
     """
-    Generic Alpha Vantage API tool for any supported function (e.g., NEWS_SENTIMENT, CURRENCY_EXCHANGE_RATE, WTI, BRENT, TOP_GAINERS_LOSERS).
+    Fetch Taiwan stock fundamental data: monthly revenue, dividend history, income statement, balance sheet, or cash flow.
 
     Args:
-        function: Exact Alpha Vantage API function name (e.g., "NEWS_SENTIMENT", "CURRENCY_EXCHANGE_RATE").
-        params_json: Optional JSON string of additional query parameters (e.g., '{"tickers": "AAPL", "limit": 5}').
+        stock_id: Taiwan stock symbol (e.g., "2330", "2881", "2891").
+        report_type: One of "month_revenue" (月營收), "dividend" (股利政策), "financial_statement" (綜合損益表), "balance_sheet" (資產負債表), or "cash_flows" (現金流量表).
+        start_date: Start date in YYYY-MM-DD format (defaults to ~2 years ago).
+        end_date: End date in YYYY-MM-DD format (defaults to today).
+        max_rows: Maximum rows returned (default 100).
     """
-    try:
-        extra = json.loads(params_json) if params_json.strip() else {}
-        if not isinstance(extra, dict):
-            return {"status": "error", "message": "params_json must be a JSON object."}
-    except json.JSONDecodeError as e:
-        return {"status": "error", "message": f"Invalid params_json: {str(e)}"}
+    default_start, default_end = _default_dates(730)
+    s_date = start_date or default_start
+    e_date = end_date or default_end
 
-    params = {"function": function.strip().upper(), **extra}
-    return _call_av(params)
+    dl = _get_loader()
+    sid = stock_id.strip()
+
+    if report_type == "dividend":
+        df = dl.taiwan_stock_dividend(stock_id=sid, start_date=s_date)
+    elif report_type == "financial_statement":
+        df = dl.taiwan_stock_financial_statement(stock_id=sid, start_date=s_date, end_date=e_date)
+    elif report_type == "balance_sheet":
+        df = dl.taiwan_stock_balance_sheet(stock_id=sid, start_date=s_date, end_date=e_date)
+    elif report_type == "cash_flows":
+        df = dl.taiwan_stock_cash_flows_statement(stock_id=sid, start_date=s_date, end_date=e_date)
+    else:
+        df = dl.taiwan_stock_month_revenue(stock_id=sid, start_date=s_date, end_date=e_date)
+
+    return {
+        "status": "success",
+        "stock_id": sid,
+        "report_type": report_type,
+        "start_date": s_date,
+        "end_date": e_date,
+        **_df_to_records(df, max_rows=max_rows),
+    }
+
+
+@mcp.tool()
+def query_finmind_dataset(
+    dataset: str,
+    data_id: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    days_back: int = 60,
+    max_rows: int = 100,
+) -> dict:
+    """
+    Generic query tool for any FinMind dataset (e.g., TaiwanFuturesDaily, TaiwanOptionDaily, USStockPrice, GoldPrice, CrudeOilPrices, TaiwanStockPER).
+
+    Args:
+        dataset: Exact FinMind dataset name (e.g., "TaiwanStockPER", "TaiwanFuturesDaily", "USStockPrice", "GoldPrice").
+        data_id: Optional asset/contract ID (e.g., "2330", "TX", "AAPL").
+        start_date: Start date in YYYY-MM-DD format.
+        end_date: End date in YYYY-MM-DD format.
+        days_back: Lookback days when start_date is omitted (default 60).
+        max_rows: Maximum rows returned (default 100).
+    """
+    default_start, default_end = _default_dates(days_back)
+    s_date = start_date or default_start
+    e_date = end_date or default_end
+
+    dl = _get_loader()
+    kwargs = {"dataset": dataset.strip(), "start_date": s_date, "end_date": e_date}
+    if data_id and data_id.strip():
+        kwargs["data_id"] = data_id.strip()
+
+    df = dl.get_data(**kwargs)
+    return {
+        "status": "success",
+        "dataset": dataset.strip(),
+        "data_id": data_id,
+        "start_date": s_date,
+        "end_date": e_date,
+        **_df_to_records(df, max_rows=max_rows),
+    }
 
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request: Request) -> JSONResponse:
     """Lightweight health endpoint for Render & external keep-alive pings."""
-    return JSONResponse({"status": "ok", "service": "AlphaVantage-MCP"})
+    return JSONResponse({"status": "ok", "service": "FinMind-MCP"})
 
 
 class BearerAuthMiddleware:
-    """Optional Bearer token guard (inactive unless MCP_AUTH_TOKEN is explicitly set)."""
+    """Optional Bearer token guard (active only if MCP_AUTH_TOKEN is explicitly set)."""
 
     def __init__(self, app, token: Optional[str]):
         self.app = app
